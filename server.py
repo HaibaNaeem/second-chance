@@ -1,4 +1,5 @@
 """Second Chance: the small helper (MCP server) that Claude Desktop talks to."""
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -21,12 +22,31 @@ app = MCPServer(
 )
 
 
+def connect_with_retry(tries=8, wait=0.5):
+    """If another program has the file open for a moment, wait and try again."""
+    for attempt in range(tries):
+        try:
+            return relate.connect(DB)
+        except relate.exceptions.OperationalError:
+            if attempt == tries - 1:
+                raise ToolError("The plan file is busy. Close other programs using it and try again.")
+            time.sleep(wait)
+
+
 @contextmanager
-def graph():
-    """Open the database for one request, then close it again."""
-    db = relate.connect(DB)
+def graph(write=False):
+    """Open the database for one request. A write saves completely or not at all."""
+    db = connect_with_retry()
     try:
+        if write:
+            db.autocommit = False
         yield db
+        if write:
+            db.commit()
+    except Exception:
+        if write:
+            db.rollback()
+        raise
     finally:
         db.close()
 
@@ -80,11 +100,18 @@ def save_decision(
     if status == "rejected" and (supported_by or depends_on):
         raise ToolError("A rejected decision only takes blocked_by")
 
-    with graph() as db:
+    with graph(write=True) as db:
         known = {r["name"] for r in db.execute("MATCH (d:Decision) RETURN d.name AS name")}
         for other in depends_on:
             if other == name or other not in known:
                 raise ToolError(f"depends_on must name another saved decision, not '{other}'")
+
+        for other in depends_on:
+            circle = list(db.execute(
+                "MATCH (:Decision {name: $other})-[:DEPENDS_ON*1..]->(:Decision {name: $name}) RETURN 1 AS x LIMIT 1",
+                {"other": other, "name": name}))
+            if circle:
+                raise ToolError(f"'{other}' already depends on '{name}', so this would make a circle.")
 
         db.execute("MERGE (d:Decision {name: $name}) SET d.status = $status",
                    {"name": name, "status": status})
@@ -108,7 +135,7 @@ def save_decision(
 @app.tool()
 def change_fact(fact: str, is_true: bool) -> dict:
     """The user says a fact really changed. Save it and report what is affected."""
-    with graph() as db:
+    with graph(write=True) as db:
         set_fact(db, fact, is_true)
         return check(db)
 

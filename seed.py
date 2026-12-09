@@ -1,10 +1,15 @@
 import os
 import shutil
+import sys
 import relate
 
 DB = "second_chance.rl"
 
-# Start fresh each time, so running this twice does not make duplicates
+# Never wipe a saved plan by accident
+if os.path.exists(DB) and "--reset" not in sys.argv:
+    sys.exit("second_chance.rl already exists. To wipe it and reload the demo, run: python seed.py --reset")
+
+# Start fresh, so running this twice does not make duplicates
 for path in (DB, DB + ".lock"):
     if os.path.isdir(path):
         shutil.rmtree(path)
