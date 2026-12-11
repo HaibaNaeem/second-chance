@@ -1,54 +1,115 @@
-import os
-import shutil
-import sys
-import relate
+from __future__ import annotations
 
-DB = "second_chance.rl"
+import argparse
+from pathlib import Path
 
-# Never wipe a saved plan by accident
-if os.path.exists(DB) and "--reset" not in sys.argv:
-    sys.exit("second_chance.rl already exists. To wipe it and reload the demo, run: python seed.py --reset")
+from memory import open_db, save_decision, upsert_fact
+from rules import DB_PATH
 
-# Start fresh, so running this twice does not make duplicates
-for path in (DB, DB + ".lock"):
-    if os.path.isdir(path):
-        shutil.rmtree(path)
-    elif os.path.exists(path):
-        os.remove(path)
 
-db = relate.connect(DB)
+def seed_wedding(db: object, scenario: str = "wedding") -> None:
+    upsert_fact(db, "Wedding is on Saturday", scenario=scenario, is_true=True)
+    upsert_fact(db, "Near family", scenario=scenario, is_true=True)
+    upsert_fact(db, "Too far from airport", scenario=scenario, is_true=True)
+    upsert_fact(
+        db,
+        "Catering budget under 5k",
+        scenario=scenario,
+        value=4200,
+        threshold=5000,
+        op="<",
+    )
 
-# One statement that makes all the cards, then all the arrows
-db.execute("""
-CREATE
-  (sat:Fact    {name: 'Wedding is on Saturday', is_true: true}),
-  (near:Fact   {name: 'Hall B is near family', is_true: true}),
-  (cousin:Fact {name: 'Photographer is family', is_true: true}),
-  (far:Fact    {name: 'Hall C is too far', is_true: true}),
+    # AND-group: needs BOTH Saturday AND budget under 5k
+    save_decision(
+        db,
+        name="Caterer X",
+        status="chosen",
+        scenario=scenario,
+        slot="caterer",
+        support_groups=[["Wedding is on Saturday", "Catering budget under 5k"]],
+    )
+    save_decision(
+        db,
+        name="Menu tasting",
+        status="chosen",
+        scenario=scenario,
+        depends_on=["Caterer X"],
+    )
+    save_decision(
+        db,
+        name="Hall A",
+        status="rejected",
+        scenario=scenario,
+        slot="venue",
+        blocked_by=["Wedding is on Saturday"],
+    )
+    save_decision(
+        db,
+        name="Hall B",
+        status="chosen",
+        scenario=scenario,
+        slot="venue",
+        support_groups=[["Near family"]],
+    )
+    save_decision(
+        db,
+        name="Hall C",
+        status="rejected",
+        scenario=scenario,
+        slot="venue",
+        blocked_by=["Wedding is on Saturday", "Too far from airport"],
+    )
 
-  (cat:Decision   {name: 'Caterer X', status: 'chosen'}),
-  (taste:Decision {name: 'Menu tasting', status: 'chosen'}),
-  (hallB:Decision {name: 'Hall B', status: 'chosen'}),
-  (photo:Decision {name: 'Cousin as photographer', status: 'chosen'}),
-  (hallA:Decision {name: 'Hall A', status: 'rejected'}),
-  (hallC:Decision {name: 'Hall C', status: 'rejected'}),
 
-  (cat)-[:SUPPORTED_BY]->(sat),
-  (taste)-[:DEPENDS_ON]->(cat),
-  (hallB)-[:SUPPORTED_BY]->(sat),
-  (hallB)-[:SUPPORTED_BY]->(near),
-  (photo)-[:SUPPORTED_BY]->(cousin),
-  (hallA)-[:BLOCKED_BY]->(sat),
-  (hallC)-[:BLOCKED_BY]->(sat),
-  (hallC)-[:BLOCKED_BY]->(far)
-""")
+def seed_honeymoon(db: object, scenario: str = "honeymoon") -> None:
+    upsert_fact(
+        db,
+        "Honeymoon budget under 3k",
+        scenario=scenario,
+        value=2600,
+        threshold=3000,
+        op="<",
+    )
+    upsert_fact(db, "Direct flight available", scenario=scenario, is_true=True)
+    save_decision(
+        db,
+        name="Bali Resort",
+        status="chosen",
+        scenario=scenario,
+        slot="destination",
+        support_groups=[["Honeymoon budget under 3k", "Direct flight available"]],
+    )
+    save_decision(
+        db,
+        name="Local Cabin",
+        status="rejected",
+        scenario=scenario,
+        slot="destination",
+        blocked_by=["Honeymoon budget under 3k"],
+    )
 
-# Read the arrows back to check them
-for row in db.execute("""
-    MATCH (a)-[r]->(b)
-    RETURN a.name AS start, type(r) AS arrow, b.name AS finish
-    ORDER BY start, finish
-"""):
-    print(f"{row['start']}  --{row['arrow']}-->  {row['finish']}")
 
-db.close()
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Seed Second Chance scenarios.")
+    parser.add_argument("--reset", action="store_true", help="Recreate second_chance.rl")
+    args = parser.parse_args()
+
+    if DB_PATH.exists() and not args.reset:
+        print(f"{DB_PATH.name} already exists. Pass --reset to overwrite.")
+        return
+
+    if DB_PATH.exists():
+        Path(DB_PATH).unlink()
+
+    db = open_db(DB_PATH)
+    try:
+        seed_wedding(db)
+        seed_honeymoon(db)
+        print(f"Seeded 'wedding' and 'honeymoon' scenarios into {DB_PATH}.")
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    main()
