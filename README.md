@@ -39,7 +39,7 @@ SECOND CHANCE
 | :--- | :--- |
 | **Isolated Scenarios** | Every `Fact` and `Decision` belongs to a `scenario` (e.g., `wedding`, `honeymoon`, `launch`), keeping separate projects isolated inside one `second_chance.rl` file. |
 | **AND/OR Support Groups** | `support_groups=[["Saturday", "Budget < 5k"], ["Near family"]]` — all facts inside a group must hold (**AND**), while any single group holding is enough (**OR**). |
-| **Numeric Threshold Facts** | Facts support `value`, `threshold`, and `op` (`<`, `<=`, `>`, `>=`, `==`, `!=`). Updating `value` (e.g., `4500 -> 5800` against `< 5000`) automatically flips truth evaluation and triggers cascades. |
+| **Numeric Threshold Facts** | Facts support `value`, `threshold`, and `op` (`<`, `<=`, `>`, `>=`, `==`). Updating `value` (e.g., `4500 -> 5800` against `< 5000`) automatically flips truth evaluation and triggers cascades. |
 | **Exclusive Slots** | Mutually exclusive roles (`venue`, `caterer`, `hosting`). Second-chance options indicate whether their slot is currently occupied by an active decision. |
 | **Multi-Hop Dependency Chains** | Decisions can depend on upstream decisions (`depends_on`), propagating `IN DOUBT` across arbitrary chain depths (`A -> B -> C`). |
 | **Non-Destructive `what_if`** | Previews full cascade impacts inside a Relate transaction (`autocommit=False`) and calls `rollback()`, leaving `second_chance.rl` completely untouched. |
