@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 try:  # mcp 2.x
-    from mcp.server import MCPServer as FastMCP
-    from mcp.server.mcpserver.exceptions import ToolError
+    from mcp.server import MCPServer as FastMCP  # type: ignore[import-not-found]
+    from mcp.server.mcpserver.exceptions import ToolError  # type: ignore[import-not-found]
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP
     from mcp.server.fastmcp.exceptions import ToolError
@@ -25,7 +25,14 @@ mcp = FastMCP(
         "Persistent decision-reason memory across chats. Whenever the user states a choice, "
         "rejection, constraint, budget/numeric threshold, or life/project change, proactively "
         "record it in the appropriate `scenario` subgraph without waiting for keywords. "
-        "Always check `list_scenarios` or `show_plan` first to reuse exact fact/decision names."
+        "Always call `get_scenarios` or `show_plan` first to reuse exact fact/decision names. "
+        "Order of work: (1) `save_fact` every fact BEFORE a decision uses it - numeric facts need "
+        "value + threshold + op (e.g. 400, 500, '<'); (2) `record_decision` for each option. "
+        "Decision statuses: 'chosen' (picked), 'rejected' (turned down), 'candidate' (kept as a "
+        "possible fallback, neither picked nor turned down). An option's REQUIREMENTS go in "
+        "`support_groups`; use `blocked_by` only for facts that actively stop an option. "
+        "To preview a change without saving it use `what_if`; to commit it use `change_fact`. "
+        "For a numeric fact always pass `value`, never `is_true`."
     ),
 )
 
@@ -46,7 +53,7 @@ def get_scenarios() -> str:
 @mcp.tool()
 def show_plan(scenario: str = "default") -> str:
     """
-    Show all stored facts, decisions, slots, in-doubt items, and second-chance candidates
+    Show all stored facts, decisions, slots, in-doubt items, and second-chance options
     for a given `scenario` (e.g., 'wedding', 'honeymoon', 'architecture').
     """
     db = open_db(DB_PATH, read_only=True)
@@ -69,7 +76,8 @@ def save_fact(
 ) -> str:
     """
     Save or update a boolean fact or numeric-threshold fact (e.g. name='Budget under 5k',
-    value=4200, threshold=5000, op='<') inside a scenario.
+    value=4200, threshold=5000, op='<') inside a scenario. Near-duplicate names of an
+    existing fact are refused so the graph stays clean.
     """
     db = open_db(DB_PATH)
     try:
@@ -102,9 +110,14 @@ def record_decision(
     confirm_new: bool = False,
 ) -> str:
     """
-    Record a chosen or rejected decision with its supporting AND-groups, blocking facts,
-    dependencies, and optional mutually exclusive `slot` (e.g. slot='venue').
-    Each inner list in `support_groups` is an AND-group; multiple inner lists are OR'd.
+    Record a decision. `status` is 'chosen' (picked), 'rejected' (turned down) or
+    'candidate' (kept as a possible fallback, neither picked nor turned down).
+    `slot` names a mutually exclusive choice (e.g. 'venue'); only one chosen option per slot.
+    `support_groups`: the option's requirements. Each inner list is an AND-group; multiple
+    inner lists are OR'd. `blocked_by`: facts that actively stop the option. `depends_on`:
+    other decisions this one relies on.
+    A rejected or candidate option is revived ("second chance") when the chosen option in
+    its slot falls into doubt and its own requirements still hold.
     """
     db = open_db(DB_PATH)
     try:
@@ -134,8 +147,9 @@ def change_fact(
     value: float | None = None,
 ) -> str:
     """
-    Persist a change to an existing boolean fact (`is_true`) or numeric fact (`value`)
-    and immediately report newly in-doubt decisions and second-chance options.
+    Persist a change to an existing true/false fact (`is_true`) or numeric fact (`value`;
+    numeric facts take `value`, never `is_true`) and immediately report newly in-doubt
+    decisions and second-chance options.
     """
     db = open_db(DB_PATH)
     try:
@@ -162,7 +176,8 @@ def what_if(
     value: float | None = None,
 ) -> str:
     """
-    Simulate changing a boolean or numeric fact WITHOUT saving it to disk.
+    Simulate changing a true/false fact (`is_true`) or numeric fact (`value`) WITHOUT
+    saving it to disk. Simulates one fact change per call.
     """
     db = open_db(DB_PATH)
     try:

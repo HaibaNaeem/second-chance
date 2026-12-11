@@ -6,7 +6,14 @@ from typing import Any
 
 import relate
 
-from rules import DB_PATH, evaluate_fact, evaluate_plan, find_similar_name, format_fact_state
+from rules import (
+    DB_PATH,
+    VALID_STATUSES,
+    evaluate_fact,
+    evaluate_plan,
+    find_similar_name,
+    format_fact_state,
+)
 
 
 class GraphValidationError(ValueError):
@@ -93,7 +100,13 @@ def upsert_fact(
     op: str | None = None,
     confirm_new: bool = False,
 ) -> dict[str, Any]:
-    """Create or update a boolean or numeric-threshold Fact inside a scenario."""
+    """
+    Create or update a boolean or numeric-threshold Fact inside a scenario.
+
+    Numeric facts need value + threshold + op together. When updating an existing numeric
+    fact, any of the three you leave out is kept from the stored fact (so a plain
+    `save_fact(name)` can never silently erase a threshold).
+    """
     clean_name = name.strip()
     clean_scenario = scenario.strip() or "default"
     if not clean_name:
@@ -110,8 +123,35 @@ def upsert_fact(
     if op is not None and op not in {"<", "<=", ">", ">=", "=="}:
         raise GraphValidationError(f"Unsupported comparison operator '{op}'.")
 
+    # Keep stored numeric details when the caller does not resend them.
+    existing = [
+        dict(r)
+        for r in db.execute(
+            """
+            MATCH (f:Fact {name: $name, scenario: $s})
+            RETURN f.value AS value, f.threshold AS threshold, f.op AS op
+            """,
+            {"name": clean_name, "s": clean_scenario},
+        )
+    ]
+    if existing:
+        cur = existing[0]
+        if value is None:
+            value = cur.get("value")
+        if threshold is None:
+            threshold = cur.get("threshold")
+        if op is None:
+            op = cur.get("op")
+
+    given = sum(x is not None for x in (value, threshold, op))
+    if given not in (0, 3):
+        raise GraphValidationError(
+            "A numeric fact needs value, threshold and op together, e.g. "
+            "value=400, threshold=500, op='<'. Leave all three out for a true/false fact."
+        )
+
     computed_true = bool(is_true)
-    if value is not None and threshold is not None and op is not None:
+    if given == 3:
         computed_true = evaluate_fact({"value": value, "threshold": threshold, "op": op})
 
     db.execute(
@@ -154,8 +194,9 @@ def save_decision(
 ) -> dict[str, Any]:
     """
     Save or update a Decision atomically inside `scenario`:
-    - Validates status, circular dependencies, unknown dependencies, and near-duplicate names
-      BEFORE writing anything to the graph.
+    - Status is 'chosen', 'rejected' or 'candidate' (an option kept on the bench).
+    - Validates status, slot conflicts, circular dependencies, unknown dependencies, and
+      near-duplicate names BEFORE writing anything to the graph.
     - `support_groups`: list of AND-groups, e.g. [["Saturday", "Budget < 5k"], ["Near family"]].
     """
     clean_name = name.strip()
@@ -165,8 +206,8 @@ def save_decision(
 
     if not clean_name:
         raise GraphValidationError("Decision name cannot be empty.")
-    if clean_status not in {"chosen", "rejected"}:
-        raise GraphValidationError("Status must be 'chosen' or 'rejected'.")
+    if clean_status not in VALID_STATUSES:
+        raise GraphValidationError("Status must be 'chosen', 'rejected' or 'candidate'.")
 
     groups = support_groups or []
     blockers = blocked_by or []
@@ -180,6 +221,26 @@ def save_decision(
             raise GraphValidationError(
                 f"Decision '{clean_name}' looks like existing decision '{sim_dec}' in scenario "
                 f"'{clean_scenario}'. Reuse '{sim_dec}' or pass confirm_new=True."
+            )
+
+    # 1b. A slot can only have one chosen option at a time
+    if clean_status == "chosen" and clean_slot:
+        holders = [
+            r["name"]
+            for r in db.execute(
+                """
+                MATCH (d:Decision {scenario: $s, slot: $slot, status: 'chosen'})
+                RETURN d.name AS name
+                """,
+                {"s": clean_scenario, "slot": clean_slot},
+            )
+            if r["name"] != clean_name
+        ]
+        if holders:
+            raise GraphValidationError(
+                f"Slot '{clean_slot}' is already held by chosen decision '{holders[0]}'. "
+                f"Re-record '{holders[0]}' as 'rejected' or 'candidate' first, "
+                f"then choose '{clean_name}'."
             )
 
     # 2. Validate dependencies exist and do not create a cycle
@@ -339,10 +400,12 @@ def update_fact_state(
         )
 
     current = rows[0]
+    is_numeric = current.get("threshold") is not None and bool(current.get("op"))
+
     _begin(db)
     try:
         if value is not None:
-            if current.get("threshold") is None or not current.get("op"):
+            if not is_numeric:
                 raise GraphValidationError(
                     f"Fact '{clean_name}' is boolean-only; pass is_true=True/False instead of value."
                 )
@@ -357,6 +420,12 @@ def update_fact_state(
                 {"name": clean_name, "s": clean_scenario, "val": float(value), "is_true": new_true},
             )
         elif is_true is not None:
+            if is_numeric:
+                # evaluate_fact ignores is_true for numeric facts, so this would silently do nothing.
+                raise GraphValidationError(
+                    f"Fact '{clean_name}' is numeric (limit {current['op']} {current['threshold']:g}); "
+                    "pass value=<new number> instead of is_true."
+                )
             db.execute(
                 """
                 MATCH (f:Fact {name: $name, scenario: $s})
@@ -425,8 +494,10 @@ def format_plan_report(report: dict[str, Any]) -> str:
     if not report["second_chance"]:
         lines.append("  (none)")
     for item in report["second_chance"]:
-        cleared = ", ".join(item["cleared_blockers"])
+        reason = item.get("reason") or f"no longer blocked by [{', '.join(item['cleared_blockers'])}]"
+        status = item.get("status")
+        tag = f" ({status})" if status else ""
         extra = f" ({item['slot_note']})" if item.get("slot_note") else ""
-        lines.append(f"  - {item['decision']}: no longer blocked by [{cleared}]{extra}")
+        lines.append(f"  - {item['decision']}{tag}: {reason}{extra}")
 
     return "\n".join(lines)

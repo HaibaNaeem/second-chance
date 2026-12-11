@@ -9,6 +9,12 @@ DB_PATH = Path(__file__).resolve().parent / "second_chance.rl"
 
 _STOPWORDS = {"is", "on", "the", "a", "an", "of", "to", "in", "at", "for", "be", "are", "was"}
 
+# Decision statuses:
+#   chosen    - the option we actually picked
+#   rejected  - an option we turned down
+#   candidate - an option we are keeping on the bench (not chosen, not turned down)
+VALID_STATUSES = {"chosen", "rejected", "candidate"}
+
 
 def normalize_text(text: str) -> str:
     return " ".join(text.strip().lower().split())
@@ -176,36 +182,35 @@ def fetch_graph_state(db: Any, scenario: str | None = None) -> dict[str, Any]:
 
 def evaluate_plan(db: Any, scenario: str | None = None) -> dict[str, Any]:
     """
-    Compute In Doubt and Second Chance items deterministically:
-    - AND-groups (`grp`): A group is satisfied iff ALL facts in that `grp` are true.
-    - Chosen decision: In Doubt if it has support groups and NONE of its AND-groups are
-      satisfied, OR if it depends (via multi-hop path) on a rejected/in-doubt decision.
-    - Rejected decision: Gets a Second Chance if it has blocking facts and ALL of them
-      are now false. Notes if another chosen decision already holds the same `slot`.
+    Compute In Doubt and Second Chance items deterministically.
+
+    Chosen decision -> IN DOUBT when:
+      - it has support groups and NONE of its AND-groups is fully true, OR
+      - one of its blocking facts is true, OR
+      - it depends (multi-hop) on a rejected / candidate / in-doubt decision.
+
+    Rejected or candidate decision -> SECOND CHANCE when it is still viable
+    (its own support groups hold and none of its blockers is true) AND either:
+      - (rejected only) it has blockers and ALL of them are now false, OR
+      - it shares a `slot` with chosen decision(s) and ALL of those are in doubt.
     """
     state = fetch_graph_state(db, scenario=scenario)
 
-    fact_lookup: dict[tuple[str, str], dict[str, Any]] = {}
     fact_truth: dict[tuple[str, str], bool] = {}
     for f in state["facts"]:
-        key = (f["scenario"], f["name"])
-        fact_lookup[key] = f
-        fact_truth[key] = evaluate_fact(f)
+        fact_truth[(f["scenario"], f["name"])] = evaluate_fact(f)
 
-    # Group supporting facts by (scenario, decision) -> {grp_id: [fact_names]}
+    # (scenario, decision) -> {grp_id: [fact_names]}
     support_groups: dict[tuple[str, str], dict[int, list[str]]] = {}
     for row in state["supports"]:
         key = (row["scenario"], row["decision"])
-        grp = int(row["grp"])
-        support_groups.setdefault(key, {}).setdefault(grp, []).append(row["fact"])
+        support_groups.setdefault(key, {}).setdefault(int(row["grp"]), []).append(row["fact"])
 
-    # Group blocking facts by (scenario, decision) -> [fact_names]
+    # (scenario, decision) -> [blocking fact names]
     block_map: dict[tuple[str, str], list[str]] = {}
     for row in state["blocks"]:
-        key = (row["scenario"], row["decision"])
-        block_map.setdefault(key, []).append(row["fact"])
+        block_map.setdefault((row["scenario"], row["decision"]), []).append(row["fact"])
 
-    # Track active chosen options per (scenario, slot)
     chosen_slots: dict[tuple[str, str], list[str]] = {}
     dec_status: dict[tuple[str, str], str] = {}
     for d in state["decisions"]:
@@ -214,28 +219,34 @@ def evaluate_plan(db: Any, scenario: str | None = None) -> dict[str, Any]:
         if d["status"] == "chosen" and d.get("slot"):
             chosen_slots.setdefault((d["scenario"], d["slot"]), []).append(d["name"])
 
-    direct_in_doubt: dict[tuple[str, str], str] = {}
+    def true_blockers(key: tuple[str, str]) -> list[str]:
+        return [fn for fn in block_map.get(key, []) if fact_truth.get((key[0], fn), False)]
 
+    def failed_groups(key: tuple[str, str]) -> list[str]:
+        """[] when the decision has no groups or at least one group is fully true."""
+        groups = support_groups.get(key, {})
+        if not groups:
+            return []
+        details: list[str] = []
+        for grp_id in sorted(groups):
+            missing = [fn for fn in groups[grp_id] if not fact_truth.get((key[0], fn), False)]
+            if not missing:
+                return []
+            details.append(f"group {grp_id} missing: {', '.join(missing)}")
+        return details
+
+    # --- Chosen decisions that are directly in doubt ---
+    direct_in_doubt: dict[tuple[str, str], str] = {}
     for d in state["decisions"]:
         if d["status"] != "chosen":
             continue
         key = (d["scenario"], d["name"])
-        groups = support_groups.get(key, {})
-        if not groups:
-            continue  # Decisions with no recorded reasons are never flagged
-
-        any_group_satisfied = False
-        failed_details: list[str] = []
-        for grp_id in sorted(groups):
-            facts_in_grp = groups[grp_id]
-            false_facts = [fn for fn in facts_in_grp if not fact_truth.get((d["scenario"], fn), False)]
-            if not false_facts:
-                any_group_satisfied = True
-                break
-            failed_details.append(f"group {grp_id} missing: {', '.join(false_facts)}")
-
-        if not any_group_satisfied:
-            direct_in_doubt[key] = "; ".join(failed_details)
+        parts = failed_groups(key)
+        blocked = true_blockers(key)
+        if blocked:
+            parts.append(f"blocked by: {', '.join(blocked)}")
+        if parts:
+            direct_in_doubt[key] = "; ".join(parts)
 
     in_doubt_results: list[dict[str, Any]] = []
     seen_in_doubt: set[tuple[str, str]] = set()
@@ -243,31 +254,26 @@ def evaluate_plan(db: Any, scenario: str | None = None) -> dict[str, Any]:
     for key, reason in direct_in_doubt.items():
         seen_in_doubt.add(key)
         in_doubt_results.append(
-            {
-                "scenario": key[0],
-                "decision": key[1],
-                "reason": reason,
-                "path": [key[1]],
-            }
+            {"scenario": key[0], "decision": key[1], "reason": reason, "path": [key[1]]}
         )
 
-    # Propagate across multi-hop DEPENDS_ON paths
-    # Sort shortest path first so the nearest root cause is reported cleanly
-    sorted_deps = sorted(state["dependencies"], key=lambda r: len(r["path"]))
-    for dep in sorted_deps:
+    # --- Chain reaction across multi-hop DEPENDS_ON paths (shortest path first) ---
+    for dep in sorted(state["dependencies"], key=lambda r: len(r["path"])):
         sc = dep["scenario"]
         dec_key = (sc, dep["decision"])
         root_key = (sc, dep["root"])
         if dec_status.get(dec_key) != "chosen" or dec_key in seen_in_doubt:
             continue
 
-        if dec_status.get(root_key) == "rejected":
+        root_status = dec_status.get(root_key)
+        if root_status in ("rejected", "candidate"):
             seen_in_doubt.add(dec_key)
+            label = "rejected decision" if root_status == "rejected" else "candidate (not chosen) decision"
             in_doubt_results.append(
                 {
                     "scenario": sc,
                     "decision": dep["decision"],
-                    "reason": f"depends on rejected decision '{dep['root']}'",
+                    "reason": f"depends on {label} '{dep['root']}'",
                     "path": dep["path"],
                 }
             )
@@ -282,32 +288,50 @@ def evaluate_plan(db: Any, scenario: str | None = None) -> dict[str, Any]:
                 }
             )
 
+    # --- Second chances: rejected + candidate options ---
     second_chance_results: list[dict[str, Any]] = []
     for d in state["decisions"]:
-        if d["status"] != "rejected":
+        if d["status"] not in ("rejected", "candidate"):
             continue
         sc = d["scenario"]
         key = (sc, d["name"])
-        blockers = block_map.get(key, [])
-        if not blockers:
+
+        # Still viable? Its own reasons must hold and nothing may block it.
+        if true_blockers(key) or failed_groups(key):
             continue
 
-        if all(not fact_truth.get((sc, fn), False) for fn in blockers):
-            slot = d.get("slot")
-            competing = chosen_slots.get((sc, slot), []) if slot else []
-            note = (
-                f"slot '{slot}' currently held by: {', '.join(competing)}"
-                if competing
-                else None
+        slot = d.get("slot")
+        competing = chosen_slots.get((sc, slot), []) if slot else []
+        blockers = block_map.get(key, [])
+
+        reason: str | None = None
+        cleared: list[str] = []
+        slot_note: str | None = None
+
+        if d["status"] == "rejected" and blockers:
+            # Rule A: every blocker that stopped it is now false.
+            cleared = blockers
+            reason = f"no longer blocked by [{', '.join(blockers)}]"
+            if competing:
+                slot_note = f"slot '{slot}' currently held by: {', '.join(competing)}"
+        elif slot and competing and all((sc, c) in seen_in_doubt for c in competing):
+            # Rule B: whoever holds the slot is now in doubt, and this option still works.
+            reason = (
+                f"slot '{slot}' holder(s) now in doubt: {', '.join(competing)}; "
+                f"this option's own reasons still hold"
             )
+
+        if reason:
             second_chance_results.append(
                 {
                     "scenario": sc,
                     "decision": d["name"],
-                    "cleared_blockers": blockers,
+                    "status": d["status"],
+                    "reason": reason,
+                    "cleared_blockers": cleared,
                     "slot": slot,
                     "competing_chosen": competing,
-                    "slot_note": note,
+                    "slot_note": slot_note,
                 }
             )
 
