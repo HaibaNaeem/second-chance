@@ -84,7 +84,7 @@ Requires **Python 3.10+**.
 # 1. Create and activate a virtual environment
 python -m venv .venv
 # Windows:
-.venv\Scriptsctivate
+.venv\Scripts\activate
 # macOS / Linux:
 source .venv/bin/activate
 
