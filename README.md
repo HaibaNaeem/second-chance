@@ -60,6 +60,35 @@ Tracing cascading consequences across arbitrary dependency depths (`(d)-[:DEPEND
 
 ---
 
+### Why a Graph Database Beats Claude’s Built-In Memory & Flat Databases
+
+Claude’s native memory (and standard key-value or SQLite-style stores) saves **flat facts**—like *"User rejected Hall A"* or *"Budget is $4,500."* It works well for recalling isolated preferences, but it breaks down when decisions depend on shifting constraints:
+
+| Capability | Claude’s Native Memory / Flat DB | Second Chance + Relate Graph |
+| :--- | :--- | :--- |
+| **What it stores** | Isolated summaries and past outcomes (*"Hall A was rejected"*). | Typed `Fact` and `Decision` nodes connected by causal edges (`SUPPORTED_BY`, `BLOCKED_BY`, `DEPENDS_ON`). |
+| **When a constraint changes** | Relies on LLM guesswork over long chat histories, often missing downstream side effects. | Runs deterministic Cypher traversals across multi-hop `DEPENDS_ON` chains to flag every affected choice `IN DOUBT`. |
+| **Reviving rejected ideas** | Rejected options stay buried twenty messages up in the transcript unless the user manually reminds Claude. | Automatically surfaces `SECOND CHANCE` candidates the instant their blockers flip `false` or their `AND`/`OR` support groups become satisfied. |
+| **Hypothetical `"What if?"` checks** | Testing a change risks polluting conversation context or mutating saved state. | Uses Relate’s Python transaction lifecycle (`autocommit=False` + `rollback()`) to simulate full plan cascades without touching disk. |
+| **Setup & Latency** | External graph servers require Docker/cloud setup and network round-trips on every tool call. | Runs in-process inside the MCP server via `relate-db`—zero external servers, sub-millisecond local Cypher queries, and minimal token overhead. |
+
+In short: **reasoning about why a choice is valid is a graph traversal problem, not a text-search problem.** Relate brings Neo4j’s Cypher pattern matching directly inside our Python MCP server with zero infrastructure overhead.
+
+---
+
+### Storage Mode: Why Single-File (`second_chance.rl`)?
+
+Relate supports three storage modes: **in-memory (`:memory:`)**, **directory store**, and **single-file store (`second_chance.rl`)**. Second Chance deliberately uses **single-file mode** (`second_chance.rl`):
+
+* **Why not In-Memory (`:memory:`)?**
+  Claude Desktop restarts MCP server subprocesses between sessions and crashes. An in-memory graph vanishes the moment the process exits, defeating Second Chance’s core purpose of reconstructing plan context and dependency chains across separate conversations.
+* **Why not Directory Mode?**
+  Directory mode spreads snapshots and write-ahead logs (WAL) across multiple Parquet/JSON files inside a folder. That adds multi-file clutter to a lightweight local MCP setup and makes sharing, backing up, or inspecting a user’s decision graph error-prone if a file is separated from its folder.
+* **Why Single-File Mode (`second_chance.rl`)?**
+  * **True cross-session persistence in one artifact:** The snapshot, catalog, and write-ahead log live inside a single portable `.rl` file on disk—giving us SQLite-like simplicity for connected graph data.
+  * **Atomic `what_if` rollbacks:** Combined with `relate-db`’s transaction controls (`autocommit=False` and `rollback()`), `second_chance.rl` stays strictly protected during hypothetical simulations while committing real updates durably.
+  * **Zero-friction portability & inspection:** Users (and hackathon judges) can inspect, copy, version, or reset the entire persistent decision graph by pointing to a single file (`./second_chance.rl`) with no external daemon or folder management.
+
 ## MCP Tools Exposed to Claude (`server.py`)
 
 Second Chance works with both `mcp` 1.x (`FastMCP`) and `mcp` 2.x (`MCPServer`) and includes proactive server instructions so Claude records constraints, choices, rejections, and changes naturally without special trigger keywords.
