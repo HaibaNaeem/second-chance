@@ -1,145 +1,159 @@
 # Second Chance
 
-**An AI assistant that remembers *why* you decided things, so when life changes it can tell you what to rethink, and which rejected options are possible again.**
+**An AI assistant that remembers *why* you decided things, so when facts change it can tell you what to rethink—and which rejected options deserve a second chance.**
 
-Built for the Relate by Neo4j Hackathon 2026 ("Context, Connected").
+Built for the **Relate by Neo4j Hackathon 2026** (*"Context, Connected"*).
 
-## The problem
+---
 
-AI assistants remember *what* you decided, but usually not *why*. Say you rejected Hall A because Saturday was booked, then you move the wedding to Sunday. A plain chat memory still treats Hall A as dead, and keeps trusting the caterer who was only free on Saturday.
+## The Problem
 
-## What Second Chance does
+AI assistants remember *what* you decided, but rarely *why*. Suppose you reject **Hall A** because the wedding is on Saturday, and later move the wedding to Sunday. A plain chat history still treats Hall A as dead—and keeps trusting **Caterer X**, who was only available on Saturday, along with downstream tasks like the menu tasting.
 
-It saves each decision together with its reasons as a graph in [Relate](https://github.com/relatedb/relate). When one fact changes, it follows the links and answers two questions:
+## What Second Chance Does
 
-1. **In doubt:** which choices have lost their reasons? (including choices that depend on those choices, however many steps away)
-2. **Second chance:** which rejected options are no longer blocked?
+Second Chance is a **Truth Maintenance System (TMS)** exposed as an **MCP (Model Context Protocol) server** (`server.py`) backed by an embedded **[Relate](https://relatedb.ai/docs/get-started/python/) graph database** (`second_chance.rl`).
 
-Example: the wedding moves off Saturday.
+Instead of relying on an LLM to guess which prior choices broke when constraints shift, Second Chance stores facts, decisions, slots, and AND/OR reasons as a live dependency graph and deterministically traverses the graph whenever a fact changes:
 
-```
+1. **In Doubt (`IN DOUBT`):** Which `chosen` decisions lost their supporting conditions—including multi-hop downstream decisions (`Caterer X -> Menu tasting`), no matter how many steps away?
+2. **Second Chance (`SECOND CHANCE`):** Which `rejected` (or `candidate`) options now have all of their required conditions satisfied—and which exclusive role (`slot`) they compete for?
+
+### Example Cascade
+
+When `Wedding is on Saturday` flips to `False`:
+
+```text
 IN DOUBT
-  Caterer X     (no longer true: Wedding is on Saturday)
+  Caterer X     (broken support: Wedding is on Saturday)
   Menu tasting  (depends on Caterer X)
 SECOND CHANCE
-  Hall A        (no longer blocked by: Wedding is on Saturday)
+  Hall A        (slot: venue | all support groups satisfied — currently filled by Hall B)
 ```
 
-Hall B stays fine, because it has a second reason (it is near family). Hall C stays rejected, because it is also too far.
+---
 
-## The two rules
+## Key Capabilities (v2)
 
-- A **chosen** decision is in doubt when **all** of its supporting facts are false, or it depends on a decision that is in doubt or rejected.
-- A **rejected** decision gets a second chance when **all** of its blocking facts are false. It means "worth checking again", not "approved".
+| Feature | How It Works |
+| :--- | :--- |
+| **Isolated Scenarios** | Every `Fact` and `Decision` belongs to a `scenario` (e.g., `wedding`, `honeymoon`, `launch`), keeping separate projects isolated inside one `second_chance.rl` file. |
+| **AND/OR Support Groups** | `support_groups=[["Saturday", "Budget < 5k"], ["Near family"]]` — all facts inside a group must hold (**AND**), while any single group holding is enough (**OR**). |
+| **Numeric Threshold Facts** | Facts support `value`, `threshold`, and `op` (`<`, `<=`, `>`, `>=`, `==`, `!=`). Updating `value` (e.g., `4500 -> 5800` against `< 5000`) automatically flips truth evaluation and triggers cascades. |
+| **Exclusive Slots** | Mutually exclusive roles (`venue`, `caterer`, `hosting`). Second-chance options indicate whether their slot is currently occupied by an active decision. |
+| **Multi-Hop Dependency Chains** | Decisions can depend on upstream decisions (`depends_on`), propagating `IN DOUBT` across arbitrary chain depths (`A -> B -> C`). |
+| **Non-Destructive `what_if`** | Previews full cascade impacts inside a Relate transaction (`autocommit=False`) and calls `rollback()`, leaving `second_chance.rl` completely untouched. |
+| **Validation & Duplicate Guards** | Blocks circular dependencies, unknown references, and fuzzy/stopword-normalized duplicate names (`"Saturday wedding"` vs. `"Wedding is on Saturday"`) while preserving distinct labeled options (`"Hall A"` vs. `"Hall B"`). |
 
-Decisions with no recorded reasons are never flagged. Nothing is stored as "in doubt": it is recomputed from the current facts each time, so every change is reversible.
+---
 
-## Why a graph?
+## Graph Architecture & Why Relate
 
-Following "what depends on what" through chains of unknown length is the natural job of a graph. In Cypher the whole chain is one pattern: `(d)-[:DEPENDS_ON*1..]->(x)`. Each flagged choice names the fact or decision at the root of the problem, read straight from the links. A table database can do this too, but needs repeated joins or recursive queries and gets harder to extend.
+Tracing cascading consequences across arbitrary dependency depths (`(d)-[:DEPENDS_ON*1..]->(x)`) is a native graph problem. Second Chance models decisions in Relate's single-file embedded store (`second_chance.rl`) with zero external database server or cloud setup:
 
-The graph has two kinds of cards, **Fact** (`is_true`) and **Decision** (`chosen` or `rejected`), and three kinds of arrows: `SUPPORTED_BY`, `BLOCKED_BY` and `DEPENDS_ON`.
+* **Nodes:** `Fact` (`name`, `scenario`, `is_true`, `value`, `threshold`, `op`) and `Decision` (`name`, `scenario`, `status` [`chosen` | `rejected` | `candidate`], `slot`)
+* **Relationships:**
+  * `SUPPORTED_BY` (with `group_id` encoding AND/OR support groups)
+  * `BLOCKED_BY` (explicit blocker facts)
+  * `DEPENDS_ON` (decision-to-decision chains)
+* **Reversible & Stateless Flags:** Nothing is permanently marked "in doubt" on disk; doubt and second-chance states are recomputed deterministically from current fact truth values on every query, making every change cleanly reversible.
 
-## How it connects to an agent
+---
 
-Second Chance is an **MCP server** (`server.py`). MCP is a standard way to give an AI app tools. Claude Desktop reads your normal chat, then calls these tools:
+## MCP Tools Exposed to Claude (`server.py`)
 
-| Tool | What it does |
-|---|---|
-| `show_plan` | List saved facts, decisions and links |
-| `save_decision` | Save a decision with its reasons (replaces its old reasons). Refuses a reason that looks like an existing fact with a different name, and suggests the existing one |
-| `change_fact` | Record that a fact really changed, and report what is affected |
-| `what_if` | Preview a change **without saving it** |
-| `check_plan` | Show what is in doubt now |
+Second Chance works with both `mcp` 1.x (`FastMCP`) and `mcp` 2.x (`MCPServer`) and includes proactive server instructions so Claude records constraints, choices, rejections, and changes naturally without special trigger keywords.
 
-The rules are plain Python and Cypher (`rules.py`), so the answers are the same every time. Claude handles the conversation; it does not write database queries.
+| Tool | Purpose |
+| :--- | :--- |
+| `get_scenarios()` | List all scenarios and node counts in `second_chance.rl` |
+| `show_plan(scenario)` | Display all facts, decisions, `IN DOUBT` items, and `SECOND CHANCE` options |
+| `save_fact(name, scenario, is_true, value, threshold, op, confirm_new)` | Save a boolean or numeric threshold fact with duplicate detection |
+| `record_decision(name, status, scenario, slot, support_groups, blocked_by, depends_on, confirm_new)` | Record a `chosen`, `rejected`, or `candidate` decision with AND/OR reasons and dependencies |
+| `change_fact(name, scenario, is_true, value)` | Persist a fact change in a transaction and return the full impact cascade |
+| `what_if(name, scenario, is_true, value)` | Simulate a fact change via rolled-back transaction without saving |
+| `delete_item(name, scenario)` | Delete a fact or decision node from a scenario |
 
-**Storage mode:** Relate's single-file mode, `second_chance.rl`, so the memory survives closing the app or starting a new chat, and the whole graph is one file you can inspect.
+---
 
-## Try it without Claude (1 minute)
+## Quickstart & Verification (No Claude Required — 1 Minute)
 
-```
+Requires **Python 3.10+**.
+
+```bash
+# 1. Create and activate a virtual environment
+python -m venv .venv
+# Windows:
+.venv\Scriptsctivate
+# macOS / Linux:
+source .venv/bin/activate
+
+# 2. Install dependencies (relate-db, mcp, pytest)
 pip install -r requirements.txt
+
+# 3. Seed the sample scenarios ('wedding' and 'honeymoon') into second_chance.rl
+python seed.py --reset
+
+# 4. Run all 21 unit & MCP server tests
+python -m pytest -q
+
+# 5. Run the 3-scenario evaluation harness
+python eval_harness.py
+
+# 6. Run the end-to-end walkthrough and inspect the saved database
 python demo.py
+python show.py wedding
 ```
 
-Needs Python 3.10 or newer (the `mcp` package requires it). A fresh install and all checks were also run on Linux with Python 3.12.
+---
 
-`demo.py` runs two stories (a wedding and a software architecture choice), previews a change, saves it, reopens the file as a new chat would, and changes it back. It never touches `second_chance.rl`.
+## Connecting to Claude Desktop
 
-Other commands:
-
-```
-python test_rules.py       # 9 checks of the rules
-python test_server.py      # 10 checks of the server: refusals, previews, saves
-python show.py             # print everything stored in second_chance.rl
-python seed.py --reset     # reload the demo wedding into second_chance.rl
-```
-
-## Connect it to Claude Desktop (Windows)
-
-1. Install Python and [Claude Desktop](https://claude.com/download); open Claude Desktop once.
-2. In a terminal in this folder:
-   ```
-   python -m venv .venv
-   .venv\Scripts\activate
-   pip install -r requirements.txt
-   python seed.py --reset
+1. Install [Claude Desktop](https://claude.com/download) and open it once so its configuration directory exists.
+2. In your activated `.venv`, run:
+   ```bash
    python connect.py
    ```
-   `connect.py` adds the helper to Claude Desktop's settings file (and keeps a backup copy).
-3. Fully quit Claude Desktop (end it in Task Manager), then reopen it. The server should appear under Settings, Desktop app, Extensions.
-4. In a new chat, try:
-   - `Using Second Chance, show me my wedding plan.`
-   - `What if the wedding was not on Saturday? Don't save anything.`
-   - `The wedding is no longer on Saturday. Save that. What should I rethink?`
-   - `I rejected a DJ because he is too expensive. Remember that.`
+   Copy the generated JSON configuration (with your absolute Python and `server.py` paths) into `claude_desktop_config.json` (*Settings → Developer → Edit Config*).
+3. Fully restart Claude Desktop (quit from Task Manager / system tray and reopen).
+4. Start a chat and try:
+   * *"Show me my wedding plan."*
+   * *"What if the wedding moves off Saturday? Don't save anything yet."*
+   * *"Okay, move the wedding to Sunday for real. What falls in doubt and what gets a second chance?"*
+   * *"Our catering budget just jumped to $5,800—update the plan and show what survives."*
 
-## Reliability
+---
 
-- Saves are all-or-nothing, and refused saves (circles, bad status, unknown dependency, look-alike fact names) are tested to leave the plan unchanged.
-- Circular dependencies (A needs B, B needs A) are refused when saving.
-- `what_if` is tested to leave the saved plan untouched, and a saved change is tested to survive closing and reopening the file.
-- Look-alike fact names ("Saturday wedding" vs "Wedding is on Saturday") are caught before they become two disconnected facts.
-- Every script uses the same plan file (next to `rules.py`), whatever folder it is started from.
-- If another program has the file open, the helper waits and retries before giving up with a readable message.
-- Values are passed to the database as parameters, never pasted into query text.
-- `seed.py` refuses to overwrite a saved plan unless you pass `--reset`.
-- Automated checks: `test_rules.py` (the rules) and `test_server.py` (the tool functions, called directly). Not automated: the lock-and-retry behaviour, a failure in the middle of a write, and the Claude Desktop connection itself. Those were checked by hand.
-
-## Known limits (honest list)
-
-- One plan per file. Different topics share one graph unless you use separate files.
-- Names must match exactly. The look-alike check is a simple word and spelling heuristic: it catches "Saturday wedding" but not every rewording (for example, "Saturday" alone against "Wedding is on Saturday" is not flagged).
-- "Supported by" means any one true reason is enough. There is no way to say "needs both A and B" yet (AND groups are the next step).
-- Rejected options are not grouped by what they compete for. Hall A can get a second chance while Hall B is already chosen; it means "worth rechecking", and the user decides.
-- Facts are true or false only. "Budget is now $3k" cannot be represented as a number.
-- Reactive: you have to say a fact changed. Nothing is detected automatically.
-- Only tested at demo size (about 15 nodes). The rules are graph traversals, not full scans, but larger plans were not measured.
-- How accurately Claude extracts reasons from messy chats was not measured.
-- No rename, delete or undo tools yet. Reset by re-seeding or editing the file through Relate.
-- The graph is only as good as what gets recorded: Claude can mis-extract reasons from a messy chat. Claude is told to save only reasons you actually gave, and `what_if` previews changes before saving.
-- Local and single-user. No accounts or sync.
-
-## Files
+## Repository Structure
 
 | File | Purpose |
-|---|---|
-| `rules.py` | The two rules |
-| `server.py` | MCP server: the tools Claude calls |
-| `connect.py` | Adds the server to Claude Desktop |
-| `seed.py` | Loads the demo wedding into `second_chance.rl` |
-| `second_chance.rl` | The saved Relate graph (demo wedding) |
-| `demo.py` | Two-story walkthrough, no Claude needed |
-| `show.py` | Prints what is stored |
-| `test_rules.py` | Automated checks of the rules |
-| `test_server.py` | Automated checks of the server tools |
-| `LICENSE` | MIT license |
-| `.gitignore` | Keeps `.venv` and `__pycache__` out of the repo |
+| :--- | :--- |
+| `rules.py` | Pure deterministic rule engine (AND/OR evaluation, numeric ops, transitive cascades, fuzzy duplicate detection) |
+| `memory.py` | Validated transactional Relate storage (`autocommit`, `commit()`, `rollback()` for `what_if`) |
+| `server.py` | MCP server exposing the 7 tools and proactive agent instructions (`mcp` 1.x & 2.x compatible) |
+| `seed.py` | Populates `second_chance.rl` with the `wedding` and `honeymoon` demo scenarios |
+| `second_chance.rl` | Pre-seeded persistent Relate graph database ready for inspection |
+| `demo.py` | End-to-end walkthrough demonstrating cascades, persistence, and reversibility |
+| `eval_harness.py` | Automated evaluation harness verifying partial failure, slot competition, and duplicate refusal |
+| `show.py` | CLI viewer to inspect any or all scenarios in `second_chance.rl` |
+| `connect.py` | Outputs the `claude_desktop_config.json` snippet with local absolute paths |
+| `test_rules.py` | Unit tests for rule evaluation, cascades, and guards |
+| `test_server.py` | Integration tests for MCP tool functions, rollbacks, and error handling |
 
-## AI assistance
+---
 
-The code was written with help from Claude (an AI assistant by Anthropic). The author chose the idea, set up the environment, ran and tested it on Windows, and connected it to Claude Desktop.
+## Known Limitations & Honest Scope
+
+* **Positive support evaluation:** Support groups evaluate whether linked facts hold (`is_true == True`); inverse conditions are modeled via complementary facts or numeric operators (`<` vs. `>=`) rather than unary `NOT` edges.
+* **Advisory second chances:** When a chosen option falls `IN DOUBT`, competing options in the same `slot` are surfaced as `SECOND CHANCE` recommendations for the user/agent to approve rather than auto-promoting silently.
+* **Heuristic duplicate matching:** Fuzzy + stopword token matching catches rewordings like `"Saturday wedding"` vs. `"Wedding is on Saturday"`, though semantically equivalent phrases with completely different vocabulary rely on the LLM checking `show_plan` first.
+* **Local single-user store:** Uses an embedded local `.rl` file with no multi-user auth, cloud sync, or point-in-time version history.
+
+---
+
+## AI Assistance Disclosure
+
+Built for the Relate by Neo4j Hackathon 2026. The project architecture, problem framing, test scenarios, Windows setup, and Claude Desktop integration were designed and verified by the author, with Claude used as a coding assistant for implementation, refactoring, and test generation.
 
 ## License
 
